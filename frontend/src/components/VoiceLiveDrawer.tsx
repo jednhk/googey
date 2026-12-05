@@ -115,7 +115,10 @@ export function VoiceLiveDrawer({ open, onClose }: VoiceLiveDrawerProps) {
 
   const playPcmChunk = (b64: string, sampleRate = 24000) => {
     if (!playbackCtxRef.current) {
-      playbackCtxRef.current = new AudioContext({ sampleRate });
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      playbackCtxRef.current = new AudioCtx();
       nextPlayTimeRef.current = playbackCtxRef.current.currentTime;
     }
     const ctx = playbackCtxRef.current;
@@ -169,6 +172,14 @@ export function VoiceLiveDrawer({ open, onClose }: VoiceLiveDrawerProps) {
     setCameraOn(false);
   };
 
+  // Attach active MediaStream reliably once <video> mounts (crucial on iOS Safari)
+  useEffect(() => {
+    if (cameraOn && videoElRef.current && videoStreamRef.current) {
+      videoElRef.current.srcObject = videoStreamRef.current;
+      videoElRef.current.play().catch(() => {});
+    }
+  }, [cameraOn, facingMode]);
+
   const startCamera = async (facing: 'environment' | 'user') => {
     stopCamera();
     try {
@@ -182,13 +193,6 @@ export function VoiceLiveDrawer({ open, onClose }: VoiceLiveDrawerProps) {
       videoStreamRef.current = stream;
       setFacingMode(facing);
       setCameraOn(true);
-
-      requestAnimationFrame(() => {
-        if (videoElRef.current) {
-          videoElRef.current.srcObject = stream;
-          videoElRef.current.play().catch(() => {});
-        }
-      });
 
       frameTimerRef.current = window.setInterval(() => {
         const ws = wsRef.current;
@@ -257,17 +261,27 @@ export function VoiceLiveDrawer({ open, onClose }: VoiceLiveDrawerProps) {
     setStatus('connecting');
     setDispatchedNotice(null);
 
-    // Unlock playback AudioContext synchronously inside click/tap gesture (required for iOS Safari)
+    // Unlock BOTH playback and mic capture AudioContexts synchronously inside the tap gesture
+    // (critical on iOS Safari, which suspends AudioContexts created inside async callbacks).
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     try {
       if (!playbackCtxRef.current) {
-        playbackCtxRef.current = new AudioContext({ sampleRate: 24000 });
+        playbackCtxRef.current = new AudioCtx();
         nextPlayTimeRef.current = playbackCtxRef.current.currentTime;
       }
       if (playbackCtxRef.current.state === 'suspended') {
         playbackCtxRef.current.resume().catch(() => {});
       }
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioCtx();
+      }
+      if (audioCtxRef.current.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
     } catch {
-      // fallback on first audio chunk
+      // fallback on open
     }
 
     try {
@@ -292,10 +306,15 @@ export function VoiceLiveDrawer({ open, onClose }: VoiceLiveDrawerProps) {
         setConnecting(false);
         setStatus('listening');
 
-        const ctx = new AudioContext();
+        const ctx = audioCtxRef.current || new AudioCtx();
         audioCtxRef.current = ctx;
+        if (ctx.state === 'suspended') {
+          ctx.resume().catch(() => {});
+        }
         const source = ctx.createMediaStreamSource(stream);
         const processor = ctx.createScriptProcessor(4096, 1, 1);
+        const silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
         processor.onaudioprocess = (ev) => {
           if (ws.readyState !== WebSocket.OPEN) return;
           const pcm = downsampleTo16k(ev.inputBuffer.getChannelData(0), ctx.sampleRate);
@@ -303,7 +322,8 @@ export function VoiceLiveDrawer({ open, onClose }: VoiceLiveDrawerProps) {
           ws.send(JSON.stringify({ type: 'audio', data: b64 }));
         };
         source.connect(processor);
-        processor.connect(ctx.destination);
+        processor.connect(silentGain);
+        silentGain.connect(ctx.destination);
       };
 
       ws.onmessage = (ev) => {

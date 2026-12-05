@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import logging
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -27,13 +29,21 @@ class CalendarService:
 
     def _load_credentials(self) -> Credentials | None:
         token_path = Path(settings.google_token_file)
-        if not token_path.exists():
-            return None
+        env_token = os.environ.get("GOOGLE_CALENDAR_TOKEN_JSON", "").strip()
         try:
-            creds = Credentials.from_authorized_user_file(str(token_path), CALENDAR_SCOPES)
+            creds: Credentials | None = None
+            if token_path.exists():
+                creds = Credentials.from_authorized_user_file(str(token_path), CALENDAR_SCOPES)
+            elif env_token:
+                creds = Credentials.from_authorized_user_info(json.loads(env_token), CALENDAR_SCOPES)
+            else:
+                return None
+
             if creds and creds.expired and creds.refresh_token:
                 creds.refresh(Request())
-                token_path.write_text(creds.to_json(), encoding="utf-8")
+                if token_path.exists() or not env_token:
+                    token_path.parent.mkdir(parents=True, exist_ok=True)
+                    token_path.write_text(creds.to_json(), encoding="utf-8")
             return creds if creds and creds.valid else None
         except Exception:
             logger.exception("Failed to load Google Calendar credentials")
