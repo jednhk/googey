@@ -421,69 +421,78 @@ class VoiceBridgeManager:
                         pass
 
                 async def gemini_to_client() -> None:
-                    async for response in session.receive():
-                        tool_call = getattr(response, "tool_call", None)
-                        if tool_call and getattr(tool_call, "function_calls", None):
-                            for fc in tool_call.function_calls:
-                                asyncio.create_task(
-                                    run_tool_async(
-                                        fc.id or new_id("fc"),
-                                        fc.name,
-                                        dict(fc.args or {}),
+                    # NOTE: In google-genai, `session.receive()` yields for a single turn and
+                    # stops at `turn_complete=True`. Loop with `while True` to keep the live
+                    # multi-turn conversation running until the socket closes.
+                    while True:
+                        got_any = False
+                        async for response in session.receive():
+                            got_any = True
+                            tool_call = getattr(response, "tool_call", None)
+                            if tool_call and getattr(tool_call, "function_calls", None):
+                                for fc in tool_call.function_calls:
+                                    logger.info("Live tool call: %s(%s)", fc.name, fc.args)
+                                    asyncio.create_task(
+                                        run_tool_async(
+                                            fc.id or new_id("fc"),
+                                            fc.name,
+                                            dict(fc.args or {}),
+                                        )
                                     )
+
+                            sc = getattr(response, "server_content", None)
+                            if not sc:
+                                continue
+
+                            if getattr(sc, "interrupted", False):
+                                await ws.send_json({"type": "interrupted"})
+
+                            in_tr = getattr(sc, "input_transcription", None)
+                            if in_tr and getattr(in_tr, "text", None):
+                                await ws.send_json(
+                                    {
+                                        "type": "transcript",
+                                        "role": "user",
+                                        "text": in_tr.text,
+                                    }
                                 )
 
-                        sc = getattr(response, "server_content", None)
-                        if not sc:
-                            continue
+                            out_tr = getattr(sc, "output_transcription", None)
+                            if out_tr and getattr(out_tr, "text", None):
+                                await ws.send_json(
+                                    {
+                                        "type": "transcript",
+                                        "role": "assistant",
+                                        "text": out_tr.text,
+                                    }
+                                )
 
-                        if getattr(sc, "interrupted", False):
-                            await ws.send_json({"type": "interrupted"})
+                            model_turn = getattr(sc, "model_turn", None)
+                            if model_turn and getattr(model_turn, "parts", None):
+                                for part in model_turn.parts:
+                                    inline = getattr(part, "inline_data", None)
+                                    if inline and getattr(inline, "data", None):
+                                        b64_audio = base64.b64encode(inline.data).decode("ascii")
+                                        await ws.send_json(
+                                            {
+                                                "type": "audio",
+                                                "data": b64_audio,
+                                                "sample_rate": 24000,
+                                            }
+                                        )
 
-                        in_tr = getattr(sc, "input_transcription", None)
-                        if in_tr and getattr(in_tr, "text", None):
-                            await ws.send_json(
-                                {
-                                    "type": "transcript",
-                                    "role": "user",
-                                    "text": in_tr.text,
-                                }
-                            )
-
-                        out_tr = getattr(sc, "output_transcription", None)
-                        if out_tr and getattr(out_tr, "text", None):
-                            await ws.send_json(
-                                {
-                                    "type": "transcript",
-                                    "role": "assistant",
-                                    "text": out_tr.text,
-                                }
-                            )
-
-                        model_turn = getattr(sc, "model_turn", None)
-                        if model_turn and getattr(model_turn, "parts", None):
-                            for part in model_turn.parts:
-                                inline = getattr(part, "inline_data", None)
-                                if inline and getattr(inline, "data", None):
-                                    b64_audio = base64.b64encode(inline.data).decode("ascii")
-                                    await ws.send_json(
-                                        {
-                                            "type": "audio",
-                                            "data": b64_audio,
-                                            "sample_rate": 24000,
-                                        }
-                                    )
-
-                        istatus = getattr(sc, "interaction_status", None)
-                        if istatus is not None:
-                            istatus_str = str(istatus.value if hasattr(istatus, "value") else istatus)
-                            await ws.send_json(
-                                {
-                                    "type": "status",
-                                    "state": "listening" if istatus_str == "IDLE" else "thinking",
-                                    "interaction_status": istatus_str,
-                                }
-                            )
+                            istatus = getattr(sc, "interaction_status", None)
+                            if istatus is not None:
+                                istatus_str = str(istatus.value if hasattr(istatus, "value") else istatus)
+                                await ws.send_json(
+                                    {
+                                        "type": "status",
+                                        "state": "listening" if istatus_str == "IDLE" else "thinking",
+                                        "interaction_status": istatus_str,
+                                    }
+                                )
+                        if not got_any:
+                            break
 
                 t_in = asyncio.create_task(client_to_gemini())
                 t_out = asyncio.create_task(gemini_to_client())
